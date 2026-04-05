@@ -4,3 +4,5 @@ mediapipe
 numpy
 pandas
 scikit-learn
+torch           # 핵심: 감정 분류 모델 실행을 위해 필수
+torchvision     # 이미지 전처리 및 모델 로드 도움
