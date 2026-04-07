@@ -1,26 +1,74 @@
 # modules/detector.py
 import cv2
+import numpy as np
 import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+import urllib.request
+import os
 
-# 반드시 class 이름이 FaceDetector (대문자 F, D)여야 합니다.
+MODEL_PATH = os.path.join(os.path.dirname(__file__), "blaze_face_short_range.tflite")
+MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+
+
 class FaceDetector:
     def __init__(self, min_detection_confidence=0.5):
-        self.mp_face_detection = mp.solutions.face_detection
-        self.detector = self.mp_face_detection.FaceDetection(
-            model_selection=0, 
-            min_detection_confidence=min_detection_confidence
+        if not os.path.exists(MODEL_PATH):
+            try:
+                urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+            except Exception:
+                if os.path.exists(MODEL_PATH):
+                    os.remove(MODEL_PATH)
+                raise RuntimeError(f"얼굴 감지 모델 다운로드 실패: {MODEL_URL}")
+
+        base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+        options = vision.FaceDetectorOptions(
+            base_options=base_options,
+            min_detection_confidence=min_detection_confidence,
         )
+        self.detector = vision.FaceDetector.create_from_options(options)
 
     def find_faces(self, image):
-        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        results = self.detector.process(image_rgb)
-        
+        """BGR 이미지를 받아 (x, y, w, h, left_eye, right_eye) 리스트를 반환"""
+        h, w, _ = image.shape
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        results = self.detector.detect(mp_image)
+
         faces = []
-        if results.detections:
-            for detection in results.detections:
-                bboxC = detection.location_data.relative_bounding_box
-                ih, iw, ic = image.shape
-                bbox = int(bboxC.xmin * iw), int(bboxC.ymin * ih), \
-                       int(bboxC.width * iw), int(bboxC.height * ih)
-                faces.append(bbox)
+        for detection in results.detections:
+            box = detection.bounding_box
+            x1 = max(0, box.origin_x)
+            y1 = max(0, box.origin_y)
+            bw = min(box.width, w - x1)
+            bh = min(box.height, h - y1)
+            if bw <= 0 or bh <= 0:
+                continue
+
+            # keypoint 0 = right eye, keypoint 1 = left eye
+            keypoints = detection.keypoints
+            if keypoints and len(keypoints) >= 2:
+                right_eye = (int(keypoints[0].x * w), int(keypoints[0].y * h))
+                left_eye = (int(keypoints[1].x * w), int(keypoints[1].y * h))
+            else:
+                right_eye = None
+                left_eye = None
+
+            faces.append((x1, y1, bw, bh, left_eye, right_eye))
         return faces
+
+    @staticmethod
+    def align_face(image, left_eye, right_eye):
+        """눈 좌표를 기준으로 얼굴을 수평 정렬"""
+        dx = right_eye[0] - left_eye[0]
+        dy = right_eye[1] - left_eye[1]
+        angle = np.degrees(np.arctan2(dy, dx))
+
+        eye_center = (
+            (left_eye[0] + right_eye[0]) // 2,
+            (left_eye[1] + right_eye[1]) // 2,
+        )
+        h, w = image.shape[:2]
+        M = cv2.getRotationMatrix2D(eye_center, angle, scale=1.0)
+        aligned = cv2.warpAffine(image, M, (w, h), flags=cv2.INTER_CUBIC)
+        return aligned

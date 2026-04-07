@@ -1,18 +1,112 @@
 # modules/classifier.py
-import random # 나중에 실제 모델 결과로 대체
+import cv2
+import numpy as np
+from PIL import Image
+from hsemotion.facial_emotions import HSEmotionRecognizer
+from transformers import pipeline
+
+# 최소 얼굴 크기 (이하면 분류 건너뜀)
+MIN_FACE_SIZE = 64
+
 
 class EmotionClassifier:
     def __init__(self):
-        # 실제 개발 시: self.model = torch.load('models/emotion_model.pth')
-        self.emotions = ['Neutral', 'Happy', 'Negative', 'Surprise']
+        # 모델 1: HSEmotion (EfficientNet-B0, AffectNet 상위)
+        self.hs_model = HSEmotionRecognizer(
+            model_name='enet_b0_8_best_afew', device='cpu'
+        )
+        self.hs_labels = [
+            'Anger', 'Contempt', 'Disgust', 'Fear',
+            'Happiness', 'Neutral', 'Sadness', 'Surprise',
+        ]
+        self.hs_label_map = {
+            'Anger': 'Angry', 'Contempt': 'Disgust', 'Disgust': 'Disgust',
+            'Fear': 'Fear', 'Happiness': 'Happy', 'Neutral': 'Neutral',
+            'Sadness': 'Sad', 'Surprise': 'Surprise',
+        }
+
+        # 모델 2: ViT (Vision Transformer)
+        self.vit_pipe = pipeline(
+            "image-classification",
+            model="trpakov/vit-face-expression",
+            framework="pt",
+        )
+        self.vit_label_map = {
+            'happy': 'Happy', 'sad': 'Sad', 'angry': 'Angry',
+            'disgust': 'Disgust', 'fear': 'Fear',
+            'surprise': 'Surprise', 'neutral': 'Neutral',
+        }
+
+        # 앙상블 가중치: HSEmotion 60%, ViT 40%
+        self.hs_weight = 0.6
+        self.vit_weight = 0.4
+
+        # CLAHE 조명 보정기
+        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+        # 통합 감정 라벨
+        self.emotions = ['Happy', 'Sad', 'Angry', 'Disgust', 'Fear', 'Surprise', 'Neutral']
+
+    def _preprocess(self, face_image):
+        lab = cv2.cvtColor(face_image, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        l = self.clahe.apply(l)
+        lab = cv2.merge([l, a, b])
+        return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+    def _hs_predict(self, rgb_image):
+        """HSEmotion 예측 → 확률 딕셔너리 반환"""
+        _, scores = self.hs_model.predict_emotions(rgb_image, logits=True)
+        scores = np.array(scores)
+        probs = np.exp(scores - scores.max()) / np.exp(scores - scores.max()).sum()
+
+        prob_dict = {e: 0.0 for e in self.emotions}
+        for i, label in enumerate(self.hs_labels):
+            mapped = self.hs_label_map[label]
+            prob_dict[mapped] += float(probs[i])
+        return prob_dict
+
+    def _vit_predict(self, pil_image):
+        """ViT 예측 → 확률 딕셔너리 반환"""
+        results = self.vit_pipe(pil_image)
+        prob_dict = {e: 0.0 for e in self.emotions}
+        for r in results:
+            mapped = self.vit_label_map.get(r['label'].lower())
+            if mapped:
+                prob_dict[mapped] += r['score']
+        return prob_dict
 
     def predict(self, face_image):
         """
-        입력받은 얼굴 이미지(Crop된 이미지)를 분석하여 정서를 반환합니다.
-        현재는 테스트를 위해 랜덤하게 반환하도록 설정되어 있습니다.
+        앙상블 예측: HSEmotion + ViT 결합.
+        Returns: (emotion, confidence, prob_dict)
         """
-        # [TODO] PyTorch 모델 추론 로직 삽입
-        # 1. 이미지 전처리 (Resize, Normalization)
-        # 2. model(input) 실행
-        # 3. 결과 반환
-        return random.choice(self.emotions)
+        h, w = face_image.shape[:2]
+
+        # 너무 작은 얼굴은 건너뜀
+        if h < MIN_FACE_SIZE or w < MIN_FACE_SIZE:
+            return 'Neutral', 0.0, {e: 0.0 for e in self.emotions}
+
+        face_image = self._preprocess(face_image)
+        rgb = cv2.cvtColor(face_image, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+
+        # 두 모델 예측
+        hs_probs = self._hs_predict(rgb)
+        vit_probs = self._vit_predict(pil_img)
+
+        # 가중 앙상블
+        combined = {}
+        for e in self.emotions:
+            combined[e] = self.hs_weight * hs_probs[e] + self.vit_weight * vit_probs[e]
+
+        top_emotion = max(combined, key=combined.get)
+        confidence = combined[top_emotion]
+
+        # 두 모델이 일치하면 신뢰도 부스트
+        hs_top = max(hs_probs, key=hs_probs.get)
+        vit_top = max(vit_probs, key=vit_probs.get)
+        if hs_top == vit_top:
+            confidence = min(1.0, confidence * 1.15)
+
+        return top_emotion, float(confidence), combined

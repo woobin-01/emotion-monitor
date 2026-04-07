@@ -1,8 +1,12 @@
-streamlit
-opencv-python
-mediapipe
-numpy
-pandas
+streamlit==1.56.0
+opencv-python==4.13.0.92
+mediapipe==0.10.33
+numpy==1.26.4
+pandas==3.0.2
 scikit-learn
-torch           # 핵심: 감정 분류 모델 실행을 위해 필수
-torchvision     # 이미지 전처리 및 모델 로드 도움
+torch==2.2.2
+torchvision==0.17.2
+timm==0.9.16
+hsemotion==0.3.0
+transformers        # ViT 앙상블 모델
+Pillow==10.2.0
